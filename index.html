@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2f6f5e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Household">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+<title>Household</title>
+<style>
+  :root{color-scheme:light;--bg:#f4f3ef;--card:#fff;--ink:#1f2328;--muted:#6b7280;--line:#e5e4df;--soft:#eceae4;
+    --accent:#2f6f5e;--accent-soft:#e3efe9;--warn:#b4541a;--warn-soft:#fbeee4;--bad:#b42318;--bad-soft:#fdecea;--ai:#3456a3;--ai-soft:#e8eefb}
+  *{box-sizing:border-box;min-width:0}
+  html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Noto Sans Thai","Segoe UI",sans-serif;-webkit-text-size-adjust:100%}
+  body{padding:env(safe-area-inset-top) 0 calc(72px + env(safe-area-inset-bottom));overflow-x:clip}
+  button,input,select{font:inherit;color:inherit}
+  .top{display:flex;justify-content:space-between;align-items:center;padding:14px 16px 8px;position:sticky;top:0;background:var(--bg);z-index:5}
+  .top h1{margin:0;font-size:24px;letter-spacing:-.01em}
+  .top .sub{font-size:13px;color:var(--muted)}
+  main{padding:0 12px 16px;max-width:640px;margin:0 auto}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin-bottom:12px}
+  .card h3{margin:0 0 6px;font-size:15px}
+  .card.warn{background:var(--warn-soft);border-color:#f0d3bd}
+  .row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid #f0efea}
+  .row:last-child{border-bottom:0}
+  .row small,.hint{color:var(--muted);font-size:12.5px;display:block}
+  .row .grow{flex:1}
+  .tap{cursor:pointer}
+  .pill{font-size:11.5px;padding:3px 8px;border-radius:999px;font-weight:600;white-space:nowrap;background:var(--soft)}
+  .p-ok{background:var(--accent-soft);color:var(--accent)} .p-warn{background:var(--warn-soft);color:var(--warn)}
+  .p-bad{background:var(--bad-soft);color:var(--bad)} .p-ai{background:var(--ai-soft);color:var(--ai)}
+  .bar{height:6px;background:var(--soft);border-radius:4px;overflow:hidden;margin-top:5px}
+  .bar i{display:block;height:100%;background:var(--accent)} .bar.w i{background:var(--warn)} .bar.d i{background:var(--bad)}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:44px;padding:0 16px;border-radius:12px;border:1px solid var(--accent);background:var(--accent);color:#fff;font-weight:600;cursor:pointer}
+  .btn.ghost{background:#fff;color:var(--accent)} .btn.danger{background:#fff;color:var(--bad);border-color:var(--bad)}
+  .btn.small{min-height:36px;padding:0 12px;font-size:14px} .btn.block{width:100%;margin-top:8px}
+  .btn:disabled{opacity:.5}
+  .btns{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+  .btns .btn{flex:1}
+  .seg{display:flex;background:var(--soft);border-radius:9px;padding:2px;gap:2px}
+  .seg button{flex:1;border:0;background:transparent;border-radius:7px;padding:7px 4px;font-size:13px;cursor:pointer;min-height:36px}
+  .seg button.on{background:#fff;font-weight:700;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+  .chips{display:flex;flex-wrap:wrap;gap:6px}
+  .chip{border:1px solid var(--line);background:#fff;border-radius:999px;padding:6px 12px;font-size:14px;cursor:pointer;min-height:36px}
+  .chip.on{background:var(--accent);border-color:var(--accent);color:#fff}
+  label.f{display:block;font-size:12.5px;color:var(--muted);margin:8px 0 3px}
+  input[type=text],input[type=number],input[type=date],input[type=password],select{width:100%;border:1px solid var(--line);border-radius:10px;padding:9px 10px;background:#fff;font-size:16px;min-height:42px}
+  input.flag{border-color:#e9a46f;background:var(--warn-soft)}
+  .grid2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}
+  .grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+  .reason{font-size:13px;background:var(--ai-soft);color:#26407a;border-radius:10px;padding:9px 10px;margin-top:8px}
+  .big{font-size:26px;font-weight:700;line-height:1.15}
+  .empty{text-align:center;color:var(--muted);padding:28px 12px}
+  .step{display:flex;gap:10px;align-items:center;padding:10px 0;border-bottom:1px solid #f0efea}
+  .step:last-child{border-bottom:0}
+  .step .n{width:28px;height:28px;border-radius:50%;background:var(--soft);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px;flex:none}
+  .step.done .n{background:var(--accent);color:#fff}
+  .tabs{position:fixed;left:0;right:0;bottom:0;display:flex;background:#fff;border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);z-index:10}
+  .tabs button{flex:1;border:0;background:none;padding:8px 0 6px;font-size:11px;color:var(--muted);cursor:pointer;min-height:56px}
+  .tabs button b{display:block;font-size:19px;line-height:1.1;font-weight:400}
+  .tabs button.on{color:var(--accent);font-weight:700}
+  .fab{position:fixed;right:16px;bottom:calc(72px + env(safe-area-inset-bottom));z-index:9;box-shadow:0 4px 14px rgba(47,111,94,.35);border-radius:999px;min-height:52px;padding:0 20px}
+  .sheet{position:fixed;inset:0;background:rgba(20,22,26,.45);z-index:20;display:flex;align-items:flex-end;justify-content:center}
+  .sheet.hidden{display:none}
+  .panel{background:var(--bg);width:100%;max-width:640px;max-height:94vh;max-height:94dvh;overflow:auto;border-radius:18px 18px 0 0;padding:0 14px calc(18px + env(safe-area-inset-bottom))}
+  .panel-head{position:sticky;top:0;background:var(--bg);display:flex;justify-content:space-between;align-items:center;padding:14px 0 10px;z-index:2}
+  .panel-head b{font-size:18px}
+  .x{border:0;background:var(--soft);border-radius:999px;width:36px;height:36px;font-size:18px;cursor:pointer}
+  .thumbs{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+  .thumbs img{width:64px;height:86px;object-fit:cover;border-radius:8px;border:1px solid var(--line)}
+  .pick{display:block;border:2px dashed #c9dfd5;border-radius:14px;padding:22px;text-align:center;color:var(--accent);font-weight:600;cursor:pointer;background:#fff}
+  .line-card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-bottom:10px}
+  .line-card.low{border-color:#e9a46f}
+  .raw{font-size:12px;color:var(--muted);font-family:ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+  .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(140px + env(safe-area-inset-bottom));background:#1f2328;color:#fff;padding:10px 16px;border-radius:12px;font-size:14px;z-index:30;max-width:90vw;opacity:0;pointer-events:none;transition:opacity .2s}
+  .toast.show{opacity:1}
+  .spinner{display:inline-block;width:18px;height:18px;border:2px solid #fff;border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite}
+  .btn.ghost .spinner{border-color:var(--accent);border-right-color:transparent}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  @media (prefers-reduced-motion:reduce){.spinner{animation:none}.toast{transition:none}}
+  .check{width:22px;height:22px;accent-color:var(--accent);flex:none}
+  .done-text{text-decoration:line-through;color:var(--muted)}
+  .err{color:var(--bad);font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<header class="top"><div><h1 id="title">Home</h1><div class="sub" id="subtitle"></div></div><div id="topAction"></div></header>
+<main id="view"></main>
+<button class="btn fab" id="fab" data-action="openScan">＋ Scan receipt</button>
+<nav class="tabs" id="tabs">
+  <button data-action="tab" data-tab="home"><b>⌂</b>Home</button>
+  <button data-action="tab" data-tab="stock"><b>▤</b>Stock</button>
+  <button data-action="tab" data-tab="fridge"><b>❄︎</b>Fridge</button>
+  <button data-action="tab" data-tab="list"><b>☑︎</b>List</button>
+  <button data-action="tab" data-tab="more"><b>⚙︎</b>More</button>
+</nav>
+<div class="sheet hidden" id="sheet"><div class="panel"><div class="panel-head"><b id="sheetTitle"></b><button class="x" data-action="closeSheet" aria-label="Close">✕</button></div><div id="sheetBody"></div></div></div>
+<div class="toast" id="toast" role="status"></div>
+<script src="logic.js"></script>
+<script src="gemini.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
