@@ -223,6 +223,27 @@
     return { tripOn, tripAfterOn, buy, urgent };
   }
 
+  // ---------- price history ----------
+  /** entries: [{date, store, unitPrice (per pack), packSize (base unit), ...}].
+      Returns rows newest first with pricePerUnit (per ml/g/pcs) and change vs the previous purchase,
+      plus cheapest / average / latest. Entries without a usable price are kept but not compared. */
+  function priceHistory(entries) {
+    const sorted = [...entries].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+    let previous = null;
+    const rows = sorted.map((entry) => {
+      const pricePerUnit = entry.unitPrice != null && entry.packSize > 0 ? entry.unitPrice / entry.packSize : null;
+      const change = pricePerUnit != null && previous ? (pricePerUnit - previous) / previous : null;
+      if (pricePerUnit != null) previous = pricePerUnit;
+      return { ...entry, pricePerUnit, change };
+    });
+    const priced = rows.filter((row) => row.pricePerUnit != null);
+    const cheapest = priced.reduce((best, row) => (!best || row.pricePerUnit < best.pricePerUnit ? row : best), null);
+    const average = priced.length ? priced.reduce((sum, row) => sum + row.pricePerUnit, 0) / priced.length : null;
+    const latest = priced.length ? priced[priced.length - 1] : null;
+    return { rows: rows.reverse(), cheapest, average, latest,
+      latestVsAverage: latest && average ? (latest.pricePerUnit - average) / average : null };
+  }
+
   // ---------- calendar (.ics) ----------
   function buildICS({ uid, title, dateISO, description, alarmDaysBefore = 1, stamp = new Date() }) {
     const day = dateISO.replace(/-/g, '');
@@ -241,7 +262,7 @@
   const api = {
     addDays, daysBetween, isoWeekday, todayISO, toBase, formatQty, normalizeRaw, findAlias,
     normalizeName, matchKey, editDistance, similarity, findSimilar, isThai,
-    observedRates, estimateUsage, remainingQty, predict, fridgeStatus, nextTripOn, planTrip, buildICS,
+    observedRates, estimateUsage, remainingQty, predict, fridgeStatus, nextTripOn, planTrip, buildICS, priceHistory,
     LOW_FRACTION,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

@@ -36,12 +36,14 @@
             pack_size_unit: nullable({ type: 'string', enum: ['ml', 'l', 'g', 'kg', 'pcs', 'roll', 'sheet'] }),
             unit_price: nullable({ type: 'number' }),
             line_total: nullable({ type: 'number', description: 'Amount charged after line discount, THB' }),
+            line_discount: nullable({ type: 'number', description: 'Discount on this line in THB, positive number' }),
+            promo_note: nullable({ type: 'string', description: "Short promotion text if any, e.g. 'Buy 2 get 1', 'member price', 'โปร 2 ชิ้น 99'" }),
             expiry_date: nullable({ type: 'string', format: 'date', description: 'Only if printed on the receipt' }),
             confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
             issue: nullable({ type: 'string' }),
           },
           required: ['raw_text', 'item_name_en', 'item_name_th', 'category', 'route', 'quantity', 'pack_size_value',
-            'pack_size_unit', 'unit_price', 'line_total', 'expiry_date', 'confidence', 'issue'],
+            'pack_size_unit', 'unit_price', 'line_total', 'line_discount', 'promo_note', 'expiry_date', 'confidence', 'issue'],
         },
       },
       notes: nullable({ type: 'string' }),
@@ -51,7 +53,7 @@
 
   const RECEIPT_PROMPT = `You read Thai supermarket and convenience-store receipts for a household stock-tracking app.
 Rules:
-- One output line per purchased product. Merge a product's discount/promotion line into that product's line_total instead of making a separate line.
+- One output line per purchased product. Merge a product's discount/promotion line into that product's line_total instead of making a separate line; put the discount amount in line_discount and a short description of the promotion in promo_note.
 - Do not output lines for VAT, subtotal, rounding, change, payment, member points or coupons. Use route='ignore' for plastic bags, deposits and service charges if you list them.
 - route: 'fmcg' = household consumable kept in a cupboard (detergent, toilet paper, rice, shampoo); 'fridge' = needs chilling or freezing (milk, meat, vegetables, eggs); 'ignore' = not stock.
 - Receipt names are often abbreviated or truncated (e.g. 'TP SCOTT 6R' = Scott toilet paper, 6 rolls). Expand into a generic item_name_en, keep raw_text exactly as printed.
@@ -250,6 +252,8 @@ Base units: ml for liquids, g for solids and powders, pcs for countable items (r
         packUnit: pick(line.pack_size_unit, ['ml', 'l', 'g', 'kg', 'pcs', 'roll', 'sheet'], null),
         unitPrice: num(line.unit_price),
         lineTotal: num(line.line_total),
+        discount: num(line.line_discount),
+        promo: str(line.promo_note),
         expiry: isoDate(line.expiry_date),
         confidence: pick(line.confidence, ['high', 'medium', 'low'], 'medium'),
         issue: str(line.issue),
@@ -293,7 +297,7 @@ Base units: ml for liquids, g for solids and powders, pcs for countable items (r
   }
 
   /** Step-by-step connection check. Returns {ok, lines[], models[], suggestedModel}. */
-  async function diagnose({ key, model }) {
+  async function diagnose({ key, model, fallbackModel }) {
     const lines = [];
     const add = (ok, text) => lines.push(`${ok === true ? '✓' : ok === false ? '✗' : '•'} ${text}`);
     add(null, `Page: ${location.protocol}//${location.host || '(local file)'} · online: ${navigator.onLine} · app mode: ${matchMedia('(display-mode: standalone)').matches ? 'Home Screen' : 'browser'}`);
@@ -328,21 +332,42 @@ Base units: ml for liquids, g for solids and powders, pcs for countable items (r
     }
     add(true, `Model "${model}" is available.`);
 
-    // Step 2: a tiny generateContent call, trying both ways of sending it.
+    // Step 2: a tiny generateContent call, trying both ways of sending it. A busy model (5xx) is not a setup problem.
     const body = { contents: [{ role: 'user', parts: [{ text: 'Reply with the single word OK.' }] }] };
-    for (const transport of ['header', 'simple']) {
-      try {
-        const response = await sendOnce(model, key, body, transport);
-        const data = await response.json().catch(() => null);
-        if (!response.ok) { add(false, `generateContent (${transport}) → ${response.status}: ${data?.error?.message || 'no message'}`); continue; }
-        writePref(TRANSPORT_KEY, transport);
-        add(true, `generateContent works (${transport === 'header' ? 'standard request' : 'simple request, no preflight'}). Reply: ${extractText(data).slice(0, 40)}`);
-        return { ok: true, lines, models };
-      } catch (error) {
-        add(false, `generateContent (${transport === 'header' ? 'standard' : 'simple'}) blocked: ${error.message}`);
+    async function tryModel(name) {
+      let busy = false;
+      for (const transport of ['header', 'simple']) {
+        try {
+          const response = await sendOnce(name, key, body, transport);
+          const data = await response.json().catch(() => null);
+          if (BUSY_STATUSES.includes(response.status)) {
+            busy = true;
+            add(null, `"${name}" is busy right now (${response.status}) — Google-side, usually temporary.`);
+            break;   // the other way of sending would hit the same busy model
+          }
+          if (!response.ok) { add(false, `generateContent (${transport}) → ${response.status}: ${data?.error?.message || 'no message'}`); continue; }
+          writePref(TRANSPORT_KEY, transport);
+          add(true, `"${name}" works (${transport === 'header' ? 'standard request' : 'simple request, no preflight'}). Reply: ${extractText(data).slice(0, 40)}`);
+          return 'ok';
+        } catch (error) {
+          add(false, `generateContent (${transport === 'header' ? 'standard' : 'simple'}) blocked: ${error.message}`);
+        }
+      }
+      return busy ? 'busy' : 'failed';
+    }
+
+    const mainResult = await tryModel(model);
+    if (mainResult === 'ok') return { ok: true, lines, models };
+    if (mainResult === 'busy' && fallbackModel && fallbackModel !== model) {
+      if (!models.includes(fallbackModel)) {
+        add(false, `Backup model "${fallbackModel}" is not available to this key.`);
+      } else if (await tryModel(fallbackModel) === 'ok') {
+        add(true, `Setup is fine. Receipts will use the backup model automatically while "${model}" is busy.`);
+        return { ok: true, lines, models, suggestedModel: fallbackModel };
       }
     }
-    return { ok: false, lines, models };
+    if (mainResult === 'busy') add(null, 'Your setup is fine — Google is overloaded. Try again in a few minutes.');
+    return { ok: false, busy: mainResult === 'busy', lines, models };
   }
 
   root.Gemini = { parseReceipt, lookupDefaults, diagnose, normalizeReceipt, normalizeDefaults, GeminiError, RECEIPT_SCHEMA };

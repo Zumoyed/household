@@ -3,7 +3,7 @@
   'use strict';
   const HH = window.HH, Gemini = window.Gemini, I18N = window.I18N;
   const t = I18N.t;
-  const APP_VERSION = '0.2.0';
+  const APP_VERSION = '0.3.0';
   const STORE_KEY = 'hh.v1', API_KEY_KEY = 'hh.geminiKey';
   const PACK_UNITS = ['ml', 'l', 'g', 'kg', 'pcs', 'roll'];
   const SUGGEST_AT = 0.8;   // similarity at which we ask "Did you mean …?"
@@ -47,9 +47,22 @@
     version: 1,
     settings: { lang: null, householdName: 'Home', memberCount: 1, shoppingWeekdays: [], leadDays: 2,
       model: 'gemini-3.5-flash', fallbackModel: 'gemini-3.1-flash-lite', setupDone: false },
-    catalog: starterCatalog(), items: [], units: [], purchases: [], aliases: [], shopping: { manual: [], ticked: {} },
+    catalog: starterCatalog(), items: [], units: [], purchases: [], aliases: [], prices: [], shopping: { manual: [], ticked: {} },
   });
   function migrate(loaded) {
+    if (!Array.isArray(loaded.prices)) {   // v0.2 kept prices only on stock units: rebuild one record per item per purchase
+      const grouped = new Map();
+      for (const unit of loaded.units) {
+        if (unit.unitPrice == null || !unit.purchaseId) continue;
+        const key = unit.purchaseId + '|' + unit.itemId;
+        const purchase = loaded.purchases.find((candidate) => candidate.id === unit.purchaseId);
+        const entry = grouped.get(key) || { id: key, itemId: unit.itemId, purchaseId: unit.purchaseId, date: purchase?.date || unit.acquiredOn,
+          store: purchase?.store || '', packSize: unit.packSize, packs: 0, totalPaid: 0, unitPrice: unit.unitPrice, remark: '', source: 'receipt' };
+        entry.packs += 1; entry.totalPaid += unit.unitPrice;
+        grouped.set(key, entry);
+      }
+      loaded.prices = [...grouped.values()];
+    }
     for (const item of loaded.items) {
       const entry = loaded.catalog[item.catalogKey];
       if (!item.nameEn && !HH.isThai(item.name)) item.nameEn = entry?.source === 'starter' ? entry.name : item.name;
@@ -62,7 +75,7 @@
     try {
       const saved = JSON.parse(localStorage.getItem(STORE_KEY) || 'null');
       if (saved && saved.version === 1) {
-        return migrate({ ...defaultState(), ...saved, settings: { ...defaultState().settings, ...saved.settings },
+        return migrate({ ...defaultState(), ...saved, prices: saved.prices, settings: { ...defaultState().settings, ...saved.settings },
           catalog: { ...starterCatalog(), ...saved.catalog } });
       }
     } catch (error) { console.warn('Could not read saved data', error); }
@@ -212,6 +225,7 @@
     state.units.forEach((unit) => { if (unit.itemId === fromId) unit.itemId = toId; });
     state.aliases.forEach((alias) => { if (alias.itemId === fromId) alias.itemId = toId; });
     state.shopping.manual.forEach((entry) => { if (entry.itemId === fromId) entry.itemId = toId; });
+    state.prices.forEach((entry) => { if (entry.itemId === fromId) entry.itemId = toId; });
     if (!to.nameEn && from.nameEn) to.nameEn = from.nameEn;
     if (!to.nameTh && from.nameTh) to.nameTh = from.nameTh;
     const known = new Set(itemNames(to).map(HH.matchKey));
@@ -296,27 +310,50 @@
       <div class="grow"><b>${title}</b><small class="hint">${hint}</small></div><span>›</span></div>`).join('')}</div>`;
   }
 
+  /** One list for both worlds: grocery running out + fridge food expiring, ranked by days left. */
+  const ATTENTION_LIMIT = 10;
+  function attentionList(plan) {
+    const onTrip = new Set(plan.buy.map((forecast) => forecast.itemId));
+    const restock = fmcgForecasts().filter((forecast) => forecast.prediction).map((forecast) => ({
+      kind: 'restock', item: forecast.item, days: Math.floor(forecast.prediction.daysLeft), date: forecast.prediction.runOutOn,
+      onTrip: onTrip.has(forecast.itemId), aiDefault: forecast.prediction.source === 'ai_default' }));
+    const soonestPerItem = new Map();
+    for (const row of fridgeRows()) {
+      if (row.status.daysToExpiry == null || soonestPerItem.has(row.item.id)) continue;   // fridgeRows is already sorted
+      soonestPerItem.set(row.item.id, { kind: 'expiry', item: row.item, days: row.status.daysToExpiry, date: row.status.expiry, basis: row.status.basis });
+    }
+    // ties: food safety first
+    return [...restock, ...soonestPerItem.values()]
+      .sort((a, b) => a.days - b.days || (a.kind === 'expiry' ? -1 : 1))
+      .slice(0, ATTENTION_LIMIT);
+  }
   function viewHome() {
     const plan = currentPlan();
-    const urgentIds = new Set(plan.urgent.map((forecast) => forecast.itemId));
-    const tripTitle = plan.tripOn ? t('beforeTrip', shortDate(plan.tripOn), plan.buy.length) : t('runningLowN', plan.buy.length);
-    const tripRows = plan.buy.map((forecast) => `<div class="row tap" data-action="openItem" data-id="${forecast.itemId}">
-      <div class="grow">${esc(forecast.name)}<small>${t('leftRunsOut', Math.max(0, Math.floor(forecast.prediction.daysLeft)), shortDate(forecast.prediction.runOutOn))}</small></div>
-      <span class="pill ${urgentIds.has(forecast.itemId) ? 'p-bad' : 'p-warn'}">${urgentIds.has(forecast.itemId) ? (plan.tripOn ? t('beforeTripBadge') : t('urgent')) : t('thisTrip')}</span></div>`).join('');
-    const tripCard = liveItems().some((item) => item.kind === 'fmcg') ? `<div class="card ${plan.buy.length ? 'warn' : ''}"><h3>${tripTitle}</h3>
-      ${tripRows || `<div class="hint">${t('nothingNeeded')}</div>`}
-      ${!plan.tripOn ? `<div class="hint" style="margin-top:6px">${t('setShoppingDay')}</div>` : ''}
-      ${plan.buy.length && plan.tripOn ? `<div class="btns"><button class="btn small ghost" data-action="calendar">${t('addToCalendar')}</button><button class="btn small ghost" data-action="tab" data-tab="list">${t('openList')}</button></div>` : ''}</div>` : '';
-
-    const soon = fridgeRows().filter((row) => row.status.useSoon);
-    const fridgeCard = soon.length ? `<div class="card"><h3>${t('useSoon')}</h3>${soon.map((row) => `
-      <div class="row"><div class="grow">${esc(itemName(row.item))}${row.unit.openedOn ? t('openedTag') : ''}<small>${basisText(row.status.basis)}</small></div>${expiryPill(row.status)}</div>`).join('')}</div>` : '';
-
-    const groceryCount = liveItems().filter((item) => item.kind === 'fmcg').length;
-    const fridgeCount = state.units.filter((unit) => ACTIVE(unit) && itemById(unit.itemId)?.kind === 'fridge').length;
-    const health = state.items.length ? `<div class="card"><h3>${t('stockCard')}</h3><div class="row tap" data-action="tab" data-tab="stock"><span>${t('groceryTracked')}</span><b>${groceryCount}</b></div>
-      <div class="row tap" data-action="tab" data-tab="fridge"><span>${t('fridgeItems')}</span><b>${fridgeCount}</b></div></div>` : '';
-    return setupCard() + tripCard + fridgeCard + health;
+    const list = attentionList(plan);
+    const restockCount = plan.buy.length;
+    const expiringCount = fridgeRows().filter((row) => row.status.daysToExpiry != null && row.status.daysToExpiry <= 3).length;
+    const tiles = `<div class="tiles">
+      <button class="tile" data-action="tab" data-tab="list"><b>${restockCount}</b><span>${t('statRestock')}</span></button>
+      <button class="tile" data-action="tab" data-tab="fridge"><b class="${expiringCount ? 'bad' : ''}">${expiringCount}</b><span>${t('statExpiring')}</span></button>
+      <button class="tile" data-action="${plan.tripOn ? 'tab' : 'openSettingsTab'}" data-tab="list"><b class="small">${plan.tripOn ? esc(shortDate(plan.tripOn)) : t('notSet')}</b><span>${t('statTrip')}</span></button></div>`;
+    const rows = list.map((entry) => {
+      const pillClass = entry.days <= 1 ? 'p-bad' : entry.days <= 3 ? 'p-warn' : entry.kind === 'restock' && entry.aiDefault ? 'p-ai' : entry.days <= 10 ? 'p-warn' : 'p-ok';
+      const daysText = entry.kind === 'restock'
+        ? (entry.days <= 0 ? t('outQ') : (entry.aiDefault ? '~' : '') + t('days', entry.days))
+        : (entry.days < 0 ? t('pastDate') : entry.days === 0 ? t('today') : t('days', entry.days));
+      const detail = entry.kind === 'restock'
+        ? t('runsOutOn', shortDate(entry.date)) + (entry.onTrip && plan.tripOn ? ' · ' + t('buyThisTrip') : '')
+        : t('expiresOnDate', shortDate(entry.date)) + (entry.basis !== 'label' ? ' · ' + basisText(entry.basis) : '');
+      return `<div class="row tap" data-action="openItem" data-id="${entry.item.id}">
+        <span class="kind ${entry.kind}">${entry.kind === 'restock' ? '🛒' : '⏰'}</span>
+        <div class="grow">${esc(itemName(entry.item))}<small>${esc(detail)}</small></div>
+        <span class="pill ${pillClass}">${daysText}</span></div>`;
+    }).join('');
+    const dashboard = state.items.length ? `<div class="card"><div style="display:flex;justify-content:space-between;align-items:baseline"><h3>${t('dashTitle')}</h3><span class="hint">${t('dashSub')}</span></div>
+      ${rows || `<div class="hint">${t('allGood')}</div>`}
+      ${plan.buy.length && plan.tripOn ? `<div class="btns"><button class="btn small ghost" data-action="calendar">${t('addToCalendar')}</button><button class="btn small ghost" data-action="tab" data-tab="list">${t('openList')}</button></div>` : ''}</div>`
+      : `<div class="card"><div class="hint">${t('noEstimatesYet')}</div></div>`;
+    return setupCard() + (state.items.length ? tiles : '') + dashboard;
   }
 
   function viewStock() {
@@ -545,7 +582,8 @@
       const aliasItem = alias ? itemById(alias.itemId) : null;
       const byName = aliasItem ? null : findExactItem([line.name, line.nameTh]);
       const target = aliasItem || byName;
-      return { ...line, target: target ? target.id : 'new', newName: lineDefaultName(line), remember: true,
+      const remark = line.promo || (line.discount ? t('discountX', baht(line.discount)) : '');
+      return { ...line, remark, target: target ? target.id : 'new', newName: lineDefaultName(line), remember: true,
         matched: aliasItem ? 'alias' : byName ? 'name' : null, packValue: line.packValue ?? (alias?.packSize ?? null) };
     });
     openSheet('confirm', { store: receipt.store || '', date: receipt.date || today(), total: receipt.total, notes: receipt.notes,
@@ -585,6 +623,7 @@
         <div><label class="f">${t('unit')}</label><select data-bind="lines.${index}.packUnit">${unitOptions(line.packUnit)}</select></div></div>
         <div class="grid2"><div><label class="f">${t('pricePaid')}</label><input type="number" inputmode="decimal" data-bind="lines.${index}.lineTotal" data-type="number" value="${line.lineTotal ?? ''}"></div>
         ${line.route === 'fridge' ? `<div><label class="f">${t('expiryBlank')}</label><input type="date" data-bind="lines.${index}.expiry" value="${esc(line.expiry || '')}"></div>` : '<div></div>'}</div>
+        <label class="f">${t('promoNote')}</label><input type="text" data-bind="lines.${index}.remark" value="${esc(line.remark || '')}" placeholder="${t('promoPh')}">
         ${line.raw ? `<label class="hint" style="margin-top:8px;display:flex;gap:8px;align-items:center"><input type="checkbox" class="check" data-bind="lines.${index}.remember" data-type="bool" ${line.remember ? 'checked' : ''}> ${t('rememberName')}</label>` : ''}`}
     </div>`;
     }).join('');
@@ -621,13 +660,57 @@
         state.aliases = state.aliases.filter((alias) => !(alias.raw === raw && (alias.store || '') === (data.store || '')));
         state.aliases.push({ raw, store: data.store || '', itemId: item.id, packSize: line.packValue });
       }
+      if (line.lineTotal != null && Number(line.lineTotal) > 0) {
+        state.prices.push({ id: uid(), itemId: item.id, purchaseId, date: data.date, store: (data.store || '').trim(), packSize,
+          packs: count, totalPaid: Number(line.lineTotal), unitPrice, remark: (line.remark || '').trim(), source: 'receipt' });
+      }
       state.shopping.manual.forEach((entry) => { if (entry.itemId === item.id) entry.done = true; });   // bought → ticked
       touched.push(item);
     }
     state.purchases.push({ id: purchaseId, store: data.store, date: data.date, total: data.total, usage: data.usage || null,
-      lines: data.lines.map((line) => ({ raw: line.raw, name: line.newName || line.name, route: line.route, quantity: line.quantity, packValue: line.packValue, packUnit: line.packUnit, lineTotal: line.lineTotal })) });
+      lines: data.lines.map((line) => ({ raw: line.raw, name: line.newName || line.name, route: line.route, quantity: line.quantity, packValue: line.packValue, packUnit: line.packUnit, lineTotal: line.lineTotal, remark: line.remark || '' })) });
     save(); closeSheet(); toast(t('tAddedStock', touched.length));
     fetchMissingDefaults(touched);
+  }
+
+  // Price history (per item): compare per litre / kg / piece so different pack sizes are fair
+  const perUnitLabel = (base) => ({ ml: unitLabel('l'), g: unitLabel('kg'), pcs: unitLabel('pcs') }[base]);
+  const perUnitValue = (pricePerBase, base) => pricePerBase * (base === 'pcs' ? 1 : 1000);
+  const perUnitText = (pricePerBase, base) => {
+    const value = perUnitValue(pricePerBase, base);
+    return `฿${value.toLocaleString('en-US', { maximumFractionDigits: value < 10 ? 2 : 0, minimumFractionDigits: value < 10 ? 2 : 0 })}${t('perUnit', perUnitLabel(base))}`;
+  };
+  function changeBadge(change) {
+    if (change == null) return `<span class="chg flat">${t('firstPurchase')}</span>`;
+    const pct = Math.round(Math.abs(change) * 100);
+    if (pct < 1) return `<span class="chg flat">= ${t('samePrice')}</span>`;
+    return change > 0 ? `<span class="chg up">▲ ${pct}%</span>` : `<span class="chg down">▼ ${pct}%</span>`;
+  }
+  const knownStores = () => [...new Set(state.prices.map((entry) => entry.store).filter(Boolean))].sort();
+  function priceCard(item) {
+    const history = HH.priceHistory(state.prices.filter((entry) => entry.itemId === item.id));
+    const form = sheet.data.priceForm;
+    const summary = history.cheapest ? `<div class="hint" style="margin-bottom:4px">${esc(t('cheapestAt', perUnitText(history.cheapest.pricePerUnit, item.baseUnit), history.cheapest.store || t('unknownStore'), shortDate(history.cheapest.date)))}
+        · ${esc(t('averagePrice', perUnitText(history.average, item.baseUnit)))}
+        ${history.latestVsAverage != null && Math.abs(history.latestVsAverage) >= 0.01 && history.rows.filter((row) => row.pricePerUnit != null).length > 1
+          ? `<br><b style="color:${history.latestVsAverage > 0 ? 'var(--bad)' : 'var(--accent)'}">${esc(t('latestVsAvg', Math.round(Math.abs(history.latestVsAverage) * 100) + '%', history.latestVsAverage > 0 ? t('pricier') : t('cheaper')))}</b>` : ''}</div>` : '';
+    const rows = history.rows.map((row) => `<div class="row">
+        <div class="grow">${esc(row.store || t('unknownStore'))} <span class="hint" style="display:inline">· ${shortDate(row.date)}</span>
+          <small>${row.packs > 1 ? `${row.packs} × ` : ''}${esc(fmtQty(row.packSize, item.baseUnit))} · ${baht(row.totalPaid)}${row.pricePerUnit != null ? ' · ' + esc(perUnitText(row.pricePerUnit, item.baseUnit)) : ''}</small>
+          ${row.remark ? `<span class="remark">🏷 ${esc(row.remark)}</span>` : ''}</div>
+        <div style="text-align:right">${row.pricePerUnit != null ? changeBadge(row.change) : ''}<br><button class="x" style="width:28px;height:28px;font-size:13px;margin-top:4px" data-action="deletePrice" data-id="${row.id}" aria-label="✕">✕</button></div></div>`).join('');
+    const formHtml = form ? `<div class="line-card" style="margin-top:8px">
+        <label class="f">${t('storeLabel')}</label><input type="text" list="storeList" data-bind="priceForm.store" value="${esc(form.store)}" placeholder="${t('storePh')}">
+        <datalist id="storeList">${knownStores().map((store) => `<option value="${esc(store)}">`).join('')}</datalist>
+        <div class="grid3"><div><label class="f">${t('pricePaid')}</label><input type="number" inputmode="decimal" data-bind="priceForm.total" data-type="number" value="${form.total ?? ''}"></div>
+          <div><label class="f">${t('packsBought')}</label><input type="number" inputmode="numeric" min="1" data-bind="priceForm.packs" data-type="number" value="${form.packs}"></div>
+          <div><label class="f">${t('packSize')} (${unitLabel(item.baseUnit)})</label><input type="number" inputmode="decimal" data-bind="priceForm.packSize" data-type="number" value="${form.packSize ?? ''}"></div></div>
+        <div class="grid2"><div><label class="f">${t('date')}</label><input type="date" data-bind="priceForm.date" value="${esc(form.date)}"></div><div></div></div>
+        <label class="f">${t('promoNote')}</label><input type="text" data-bind="priceForm.remark" value="${esc(form.remark)}" placeholder="${t('promoPh')}">
+        <label class="hint" style="margin-top:8px;display:flex;gap:8px;align-items:center"><input type="checkbox" class="check" data-bind="priceForm.addStock" data-type="bool" ${form.addStock ? 'checked' : ''}> ${t('alsoAddStock')}</label>
+        <div class="btns"><button class="btn ghost" data-action="togglePriceForm">${t('cancel')}</button><button class="btn" data-action="savePrice">${t('savePrice')}</button></div></div>`
+      : `<button class="btn small ghost block" data-action="togglePriceForm">${t('addPrice')}</button>`;
+    return `<div class="card" style="margin-top:12px"><h3>${t('priceHistory')}</h3>${summary}${rows || `<div class="hint">${t('noPrices')}</div>`}${formHtml}</div>`;
   }
 
   // Item detail
@@ -662,6 +745,7 @@
     return `<div class="hint" style="margin:-4px 0 10px">${esc(stockSummary(item))}${item.preferredPackSize ? ' · ' + esc(fmtQty(item.preferredPackSize, item.baseUnit)) : ''}
         ${otherNames.length ? `<br>${t('alsoKnownAs')}: ${esc(otherNames.join(', '))}` : ''}</div>
       ${dupBanner}${predictionBlock}${actions}
+      ${priceCard(item)}
       ${item.kind === 'fmcg' ? `<div class="card" style="margin-top:12px"><h3>${t('settings')}</h3>
         <label class="f">${t('usageOverride', unitLabel(item.baseUnit))}</label>
         <input type="number" inputmode="decimal" id="overrideInput" value="${item.overridePerDay ?? ''}" placeholder="${prediction ? (+prediction.usagePerDay.toFixed(2)) : ''}">
@@ -753,6 +837,25 @@
       save(); renderSheet(); toast(t('tSaved'));
     },
     refetchDefaults: () => { const item = itemById(sheet.data.itemId); delete state.catalog[item.catalogKey]; fetchDefaults(item); renderSheet(); },
+    togglePriceForm: () => {
+      const item = itemById(sheet.data.itemId);
+      const lastStore = state.prices.filter((entry) => entry.itemId === item.id).sort((a, b) => (a.date < b.date ? 1 : -1))[0]?.store || '';
+      sheet.data.priceForm = sheet.data.priceForm ? null
+        : { store: lastStore, total: null, packs: 1, packSize: item.preferredPackSize, date: today(), remark: '', addStock: true };
+      renderSheet();
+    },
+    savePrice: () => {
+      const item = itemById(sheet.data.itemId), form = sheet.data.priceForm;
+      if (!(Number(form.total) > 0)) { toast(t('enterPrice')); return; }
+      const packs = Math.max(1, Math.round(Number(form.packs) || 1));
+      const packSize = Number(form.packSize) > 0 ? Number(form.packSize) : item.preferredPackSize || 1;
+      const purchaseId = uid();
+      state.prices.push({ id: uid(), itemId: item.id, purchaseId, date: form.date || today(), store: (form.store || '').trim(), packSize, packs,
+        totalPaid: Number(form.total), unitPrice: Number(form.total) / packs, remark: (form.remark || '').trim(), source: 'manual' });
+      if (form.addStock) { addUnits(item, { count: packs, packSize, acquiredOn: form.date || today(), unitPrice: Number(form.total) / packs, purchaseId }); ensureOneOpen(item); }
+      sheet.data.priceForm = null; save(); renderSheet(); toast(t('tPriceSaved'));
+    },
+    deletePrice: (el) => { state.prices = state.prices.filter((entry) => entry.id !== el.dataset.id); save(); renderSheet(); toast(t('tPriceRemoved')); },
     mergeInto: (el) => doMerge(el.dataset.to),
     mergeSelected: () => { const toId = $('#mergeTarget').value; if (toId) doMerge(toId); },
     archiveItem: () => { const item = itemById(sheet.data.itemId); item.archived = true; save(); closeSheet(); toast(t('tStopped', itemName(item))); },
@@ -804,8 +907,8 @@
       setKey($('#apiKey').value); const button = $('#testKeyBtn'); const result = $('#testResult');
       button.disabled = true; button.innerHTML = `<span class="spinner"></span> ${t('testing')}`; result.textContent = '';
       try {
-        const check = await Gemini.diagnose({ key: getKey(), model: state.settings.model });
-        result.style.color = check.ok ? 'var(--accent)' : 'var(--bad)';
+        const check = await Gemini.diagnose({ key: getKey(), model: state.settings.model, fallbackModel: state.settings.fallbackModel });
+        result.style.color = check.ok ? 'var(--accent)' : check.busy ? 'var(--warn)' : 'var(--bad)';
         result.style.whiteSpace = 'pre-wrap';
         result.innerHTML = `<div id="diagText">${esc(check.lines.join('\n'))}</div>`;
         if (check.suggestedModel) {
@@ -883,7 +986,7 @@
         const imported = JSON.parse(text);
         if (imported.version !== 1 || !Array.isArray(imported.items)) throw new Error('Not a household backup file');
         delete imported.exportedAt; delete imported.app;
-        state = migrate({ ...defaultState(), ...imported, settings: { ...defaultState().settings, ...imported.settings } });
+        state = migrate({ ...defaultState(), ...imported, prices: imported.prices, settings: { ...defaultState().settings, ...imported.settings } });
         I18N.setLang(state.settings.lang || 'en'); save(); render(); toast(t('tImported', state.items.length));
       }).catch((error) => toast(t('tImportFailed', error.message)));
     }
