@@ -116,12 +116,38 @@ Base units: ml for liquids, g for solids and powders, pcs for countable items (r
     return text.replace(/^\s*```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '');
   }
 
+  // Two ways to send the same request:
+  //  'header' — JSON + x-goog-api-key header (the documented way; the browser sends a CORS preflight first)
+  //  'simple' — key in the URL, Content-Type text/plain (a "simple" request: no preflight)
+  // If 'header' fails at the network level (Safari: "Load failed"), we try 'simple' once and remember what worked.
+  const TRANSPORT_KEY = 'hh.geminiTransport';
+  const readPref = (name, fallback) => { try { return localStorage.getItem(name) || fallback; } catch (_) { return fallback; } };
+  const writePref = (name, value) => { try { localStorage.setItem(name, value); } catch (_) { /* ignore */ } };
+
+  function sendOnce(model, key, body, transport) {
+    const url = `${API_BASE}${encodeURIComponent(model)}:generateContent`;
+    if (transport === 'simple') {
+      return fetch(`${url}?key=${encodeURIComponent(key)}`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify(body) });
+    }
+    return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body) });
+  }
+
   async function post(model, key, body) {
-    const response = await fetch(`${API_BASE}${encodeURIComponent(model)}:generateContent`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify(body),
-    });
+    const preferred = readPref(TRANSPORT_KEY, 'header');
+    const order = preferred === 'simple' ? ['simple', 'header'] : ['header', 'simple'];
+    let response = null, networkError = null;
+    for (const transport of order) {
+      try {
+        response = await sendOnce(model, key, body, transport);
+        writePref(TRANSPORT_KEY, transport);
+        break;
+      } catch (error) {
+        networkError = error;   // TypeError "Load failed" / "Failed to fetch": no readable response
+      }
+    }
+    if (!response) {
+      throw new GeminiError(`Could not reach Gemini (${networkError && networkError.message}). Run More → Test connection for details.`);
+    }
     const text = await response.text();
     let data = null;
     try { data = JSON.parse(text); } catch (_) { /* keep raw text for the error */ }
@@ -233,5 +259,58 @@ Base units: ml for liquids, g for solids and powders, pcs for countable items (r
     return normalizeDefaults(result.json);
   }
 
-  root.Gemini = { parseReceipt, lookupDefaults, normalizeReceipt, normalizeDefaults, GeminiError, RECEIPT_SCHEMA };
+  /** Step-by-step connection check. Returns {ok, lines[], models[], suggestedModel}. */
+  async function diagnose({ key, model }) {
+    const lines = [];
+    const add = (ok, text) => lines.push(`${ok === true ? '✓' : ok === false ? '✗' : '•'} ${text}`);
+    add(null, `Page: ${location.protocol}//${location.host || '(local file)'} · online: ${navigator.onLine} · app mode: ${matchMedia('(display-mode: standalone)').matches ? 'Home Screen' : 'browser'}`);
+    if (location.protocol !== 'https:') add(false, 'The app is not opened from an https:// address. Open it from your GitHub Pages / Netlify link.');
+    if (!key) { add(false, 'No API key saved.'); return { ok: false, lines, models: [] }; }
+    add(null, `Key: ${key.slice(0, 4)}…${key.slice(-4)} (${key.length} chars)${/\s/.test(key) ? ' — contains spaces!' : ''}`);
+
+    // Step 1: list models — a simple GET (no preflight). Tests network + key + region.
+    let models = [];
+    try {
+      const response = await fetch(`${API_BASE.replace(/models\/$/, 'models')}?pageSize=1000&key=${encodeURIComponent(key)}`);
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        add(false, `Google answered ${response.status}: ${data?.error?.message || 'no message'}`);
+        return { ok: false, lines, models };
+      }
+      models = (data.models || []).filter((entry) => (entry.supportedGenerationMethods || []).includes('generateContent'))
+        .map((entry) => entry.name.replace(/^models\//, ''));
+      add(true, `Reached Google and the key works (${models.length} models available).`);
+    } catch (error) {
+      add(false, `Could not reach Google at all (${error.message}). Check: Wi-Fi/mobile data, VPN, iCloud Private Relay, Safari content blockers, or a network that blocks googleapis.com.`);
+      return { ok: false, lines, models };
+    }
+
+    const flashModels = models.filter((name) => /flash/.test(name) && !/(image|tts|audio|live|embedding)/.test(name));
+    let suggestedModel = null;
+    if (!models.includes(model)) {
+      suggestedModel = flashModels.find((name) => !/preview|exp/.test(name)) || flashModels[0] || null;
+      add(false, `Model "${model}" is not available to this key.${suggestedModel ? ` Try "${suggestedModel}".` : ''}`);
+      add(null, `Flash models: ${flashModels.slice(0, 8).join(', ') || 'none'}`);
+      return { ok: false, lines, models, suggestedModel };
+    }
+    add(true, `Model "${model}" is available.`);
+
+    // Step 2: a tiny generateContent call, trying both ways of sending it.
+    const body = { contents: [{ role: 'user', parts: [{ text: 'Reply with the single word OK.' }] }] };
+    for (const transport of ['header', 'simple']) {
+      try {
+        const response = await sendOnce(model, key, body, transport);
+        const data = await response.json().catch(() => null);
+        if (!response.ok) { add(false, `generateContent (${transport}) → ${response.status}: ${data?.error?.message || 'no message'}`); continue; }
+        writePref(TRANSPORT_KEY, transport);
+        add(true, `generateContent works (${transport === 'header' ? 'standard request' : 'simple request, no preflight'}). Reply: ${extractText(data).slice(0, 40)}`);
+        return { ok: true, lines, models };
+      } catch (error) {
+        add(false, `generateContent (${transport === 'header' ? 'standard' : 'simple'}) blocked: ${error.message}`);
+      }
+    }
+    return { ok: false, lines, models };
+  }
+
+  root.Gemini = { parseReceipt, lookupDefaults, diagnose, normalizeReceipt, normalizeDefaults, GeminiError, RECEIPT_SCHEMA };
 })(window);

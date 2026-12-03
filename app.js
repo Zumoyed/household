@@ -577,11 +577,22 @@
       setKey($('#apiKey').value); const button = $('#testKeyBtn'); const result = $('#testResult');
       button.disabled = true; button.innerHTML = '<span class="spinner"></span> Testing…'; result.textContent = '';
       try {
-        const defaults = await Gemini.lookupDefaults({ key: getKey(), model: state.settings.model, itemName: 'Dishwashing liquid' });
-        result.style.color = 'var(--accent)'; result.textContent = `✓ Works. Example estimate: dish soap ≈ ${defaults.perPersonPerDay ?? '?'} ${defaults.baseUnit}/person/day.`;
-        state.settings.setupDone = true; save();
+        const check = await Gemini.diagnose({ key: getKey(), model: state.settings.model });
+        result.style.color = check.ok ? 'var(--accent)' : 'var(--bad)';
+        result.style.whiteSpace = 'pre-wrap';
+        result.textContent = check.lines.join('\n');
+        if (check.suggestedModel) {
+          result.insertAdjacentHTML('beforeend', `<button class="btn small block" data-action="useModel" data-model="${esc(check.suggestedModel)}">Use ${esc(check.suggestedModel)}</button>`);
+        }
+        result.insertAdjacentHTML('beforeend', '<button class="btn small ghost block" data-action="copyDiagnostics">Copy details</button>');
+        if (check.ok) { state.settings.setupDone = true; save(); }
       } catch (error) { result.style.color = 'var(--bad)'; result.textContent = String(error.message || error); }
       button.disabled = false; button.textContent = 'Test connection';
+    },
+    useModel: (el) => { state.settings.model = el.dataset.model; save(); render(); toast(`Model set to ${el.dataset.model} — tap Test connection again`); },
+    copyDiagnostics: async () => {
+      const text = ($('#testResult')?.innerText || '').replace(/\n?(Use .*|Copy details)$/gm, '').trim();
+      try { await navigator.clipboard.writeText(text); toast('Copied — paste it to Claude'); } catch (_) { toast('Could not copy; take a screenshot instead'); }
     },
     exportData: async () => {
       const text = JSON.stringify({ ...state, exportedAt: new Date().toISOString(), app: APP_VERSION }, null, 2);
