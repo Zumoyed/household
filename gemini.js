@@ -55,6 +55,7 @@ Rules:
 - Do not output lines for VAT, subtotal, rounding, change, payment, member points or coupons. Use route='ignore' for plastic bags, deposits and service charges if you list them.
 - route: 'fmcg' = household consumable kept in a cupboard (detergent, toilet paper, rice, shampoo); 'fridge' = needs chilling or freezing (milk, meat, vegetables, eggs); 'ignore' = not stock.
 - Receipt names are often abbreviated or truncated (e.g. 'TP SCOTT 6R' = Scott toilet paper, 6 rolls). Expand into a generic item_name_en, keep raw_text exactly as printed.
+- Always fill item_name_th with the common generic Thai name (e.g. 'กระดาษชำระ', 'น้ำยาซักผ้า', 'นมสด'), even when the receipt is in English.
 - Extract pack size from the name when present (1L, 500ML, 6R, 12 ม้วน, 5KG, x12). '6R' = 6 rolls. For a multipack, quantity = number of multipacks.
 - Thai receipts may use the Buddhist era (2569 = 2026). Output Gregorian dates.
 - If text is unreadable, guess the most likely product, set confidence='low' and explain in issue. Never invent lines.`;
@@ -154,8 +155,37 @@ Base units: ml for liquids, g for solids and powders, pcs for countable items (r
     return { ok: response.ok, status: response.status, data, text };
   }
 
-  async function generateJSON({ key, model, system, parts, schema }) {
+  // 500/502/503/504 = Google-side, usually "model overloaded". Retry with waits, then try the backup model.
+  const BUSY_STATUSES = [500, 502, 503, 504];
+  const RETRY_WAITS_MS = [0, 2000, 5000];
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  async function postWithRetry(models, key, body, onStatus) {
+    let lastResult = null, lastNetworkError = null;
+    for (const [modelIndex, model] of models.entries()) {
+      for (const [attempt, waitMs] of RETRY_WAITS_MS.entries()) {
+        if (waitMs) {
+          onStatus && onStatus(`Gemini is busy — retrying ${model} (${attempt + 1}/${RETRY_WAITS_MS.length})…`);
+          await sleep(waitMs);
+        } else if (modelIndex > 0) {
+          onStatus && onStatus(`Still busy — trying backup model ${model}…`);
+        }
+        try {
+          lastResult = await post(model, key, body);
+          lastResult.model = model;
+          if (!BUSY_STATUSES.includes(lastResult.status)) return lastResult;
+        } catch (error) {
+          lastNetworkError = error;   // an overloaded server can also look like "Load failed"
+        }
+      }
+    }
+    if (lastResult) return lastResult;
+    throw lastNetworkError || new GeminiError('Gemini request failed');
+  }
+
+  async function generateJSON({ key, model, fallbackModel, system, parts, schema, onStatus }) {
     if (!key) throw new GeminiError('Add your Gemini API key in More → Settings first.');
+    const models = [model, fallbackModel].filter((name, index, list) => name && list.indexOf(name) === index);
     const base = { systemInstruction: { parts: [{ text: system }] }, contents: [{ role: 'user', parts }] };
     const formats = [
       { temperature: 0, responseFormat: { text: { mimeType: 'application/json', schema } } },
@@ -166,9 +196,12 @@ Base units: ml for liquids, g for solids and powders, pcs for countable items (r
     try { startFormat = Number(localStorage.getItem(FORMAT_KEY)) === 1 ? 1 : 0; } catch (_) { /* ignore */ }
     for (let formatIndex = startFormat; formatIndex < formats.length; formatIndex++) {
       for (let attempt = 0; attempt < 2; attempt++) {
-        const result = await post(model, key, { ...base, generationConfig: formats[formatIndex] });
+        const result = await postWithRetry(models, key, { ...base, generationConfig: formats[formatIndex] }, onStatus);
         if (!result.ok) {
           const message = result.data?.error?.message || result.text.slice(0, 300);
+          if (BUSY_STATUSES.includes(result.status)) {
+            throw new GeminiError(`Gemini is busy right now (${result.status}) — tried ${models.join(' and ')} ${RETRY_WAITS_MS.length} times each. Wait a minute and try again.`);
+          }
           const fieldRejected = result.status === 400 && /responseFormat|response_format|Unknown name|Invalid JSON payload/i.test(message);
           if (fieldRejected && formatIndex === 0) { lastError = new GeminiError(message); break; }
           if (result.status === 429) throw new GeminiError('Free-tier limit reached (429). Wait a bit, or try again after midnight Pacific time.');
@@ -181,7 +214,7 @@ Base units: ml for liquids, g for solids and powders, pcs for countable items (r
           const usage = result.data.usageMetadata || {};
           return {
             json: JSON.parse(extractText(result.data)),
-            usage: { input: usage.promptTokenCount || 0, output: (usage.candidatesTokenCount || 0) + (usage.thoughtsTokenCount || 0) },
+            usage: { input: usage.promptTokenCount || 0, output: (usage.candidatesTokenCount || 0) + (usage.thoughtsTokenCount || 0), model: result.model },
             format: formatIndex === 0 ? 'responseFormat' : 'responseJsonSchema',
           };
         } catch (error) {
@@ -240,7 +273,7 @@ Base units: ml for liquids, g for solids and powders, pcs for countable items (r
     };
   }
 
-  async function parseReceipt({ key, model, files, aliasHints }) {
+  async function parseReceipt({ key, model, fallbackModel, files, aliasHints, onStatus }) {
     const parts = [];
     for (const file of files) parts.push({ inlineData: { mimeType: 'image/jpeg', data: await fileToJpegBase64(file) } });
     let instruction = 'Extract this receipt.';
@@ -249,13 +282,13 @@ Base units: ml for liquids, g for solids and powders, pcs for countable items (r
       instruction += '\n\nThis household previously confirmed these receipt names:\n' + aliasHints.slice(0, 100).map((hint) => `- '${hint.raw}' = ${hint.name}`).join('\n');
     }
     parts.push({ text: instruction });
-    const result = await generateJSON({ key, model, system: RECEIPT_PROMPT, parts, schema: RECEIPT_SCHEMA });
+    const result = await generateJSON({ key, model, fallbackModel, system: RECEIPT_PROMPT, parts, schema: RECEIPT_SCHEMA, onStatus });
     return { receipt: normalizeReceipt(result.json), usage: result.usage, format: result.format };
   }
 
-  async function lookupDefaults({ key, model, itemName, packHint }) {
+  async function lookupDefaults({ key, model, fallbackModel, itemName, packHint }) {
     const text = `Item: ${itemName}` + (packHint ? `\nPack seen: ${packHint}` : '');
-    const result = await generateJSON({ key, model, system: DEFAULTS_PROMPT, parts: [{ text }], schema: DEFAULTS_SCHEMA });
+    const result = await generateJSON({ key, model, fallbackModel, system: DEFAULTS_PROMPT, parts: [{ text }], schema: DEFAULTS_SCHEMA });
     return normalizeDefaults(result.json);
   }
 

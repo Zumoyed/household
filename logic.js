@@ -43,6 +43,68 @@
     return anyStore;
   }
 
+  // ---------- name matching (typos, Thai/English variants) ----------
+  // Layer 1: normalizeName — case, spacing, punctuation, invisible characters, Thai ํา → ำ.
+  // Layer 2: matchKey — also drops English plural endings ("eggs" = "egg").
+  // Layer 3: similarity — edit distance + word order + containment, 0..1.
+  function normalizeName(text) {
+    return String(text || '').normalize('NFC').toLowerCase()
+      .replace(/[​-‍﻿]/g, '')
+      .replace(/ํา/g, 'ำ')            // นิคหิต + สระอา typed separately → สระอำ
+      .replace(/[^\p{L}\p{N}\p{M}\s]/gu, ' ')
+      .replace(/\s+/g, ' ').trim();
+  }
+  const matchKey = (text) => normalizeName(text).split(' ')
+    .map((word) => (/^[a-z]{4,}$/.test(word) ? word.replace(/(ches|shes|sses|xes)$/, (m) => m.slice(0, -2)).replace(/([^s])s$/, '$1') : word))
+    .join(' ');
+
+  function editDistance(a, b) {   // Damerau–Levenshtein (adjacent swaps count as 1)
+    const x = Array.from(a), y = Array.from(b);
+    const d = Array.from({ length: x.length + 1 }, (_, i) => [i, ...Array(y.length).fill(0)]);
+    for (let j = 1; j <= y.length; j++) d[0][j] = j;
+    for (let i = 1; i <= x.length; i++) {
+      for (let j = 1; j <= y.length; j++) {
+        const cost = x[i - 1] === y[j - 1] ? 0 : 1;
+        d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+        if (i > 1 && j > 1 && x[i - 1] === y[j - 2] && x[i - 2] === y[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+      }
+    }
+    return d[x.length][y.length];
+  }
+
+  function similarity(a, b) {
+    const ka = matchKey(a), kb = matchKey(b);
+    if (!ka || !kb) return 0;
+    if (ka === kb) return 1;
+    const ratio = (p, q) => 1 - editDistance(p, q) / Math.max(Array.from(p).length, Array.from(q).length);
+    const sorted = (k) => k.split(' ').sort().join(' ');
+    let score = Math.max(ratio(ka, kb), ratio(sorted(ka), sorted(kb)));
+    const [shorter, longer] = ka.length <= kb.length ? [ka, kb] : [kb, ka];
+    const lengthShare = Array.from(shorter).length / Array.from(longer).length;
+    if (Array.from(shorter).length >= 3 && longer.includes(shorter)) score = Math.max(score, 0.75 + 0.25 * lengthShare);
+    // A typo inside one word of a longer name: compare against each run of the same number of words
+    const shortWords = shorter.split(' '), longWords = longer.split(' ');
+    if (longWords.length > shortWords.length && Array.from(shorter).length >= 4) {
+      for (let start = 0; start + shortWords.length <= longWords.length; start++) {
+        const window = longWords.slice(start, start + shortWords.length).join(' ');
+        score = Math.max(score, ratio(shorter, window) * (0.8 + 0.2 * lengthShare));
+      }
+    }
+    return score;
+  }
+
+  /** candidates: [{id, label, names:[...]}] → best matches [{id, label, score}] sorted by score. */
+  function findSimilar(query, candidates, { min = 0.6, limit = 5 } = {}) {
+    if (!normalizeName(query)) return [];
+    return candidates
+      .map((candidate) => ({ id: candidate.id, label: candidate.label,
+        score: Math.max(0, ...candidate.names.filter(Boolean).map((name) => similarity(query, name))) }))
+      .filter((match) => match.score >= min)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
+  }
+  const isThai = (text) => /[฀-๿]/.test(String(text || ''));
+
   // ---------- prediction ----------
   const LOW_FRACTION = 0.15, EWMA_ALPHA = 0.5;
   const U_OVERRIDE = 0.15, U_ONE = 0.25, U_DEFAULT = 0.35, U_MIN = 0.10, U_MAX = 0.40;
@@ -178,6 +240,7 @@
 
   const api = {
     addDays, daysBetween, isoWeekday, todayISO, toBase, formatQty, normalizeRaw, findAlias,
+    normalizeName, matchKey, editDistance, similarity, findSimilar, isThai,
     observedRates, estimateUsage, remainingQty, predict, fridgeStatus, nextTripOn, planTrip, buildICS,
     LOW_FRACTION,
   };
